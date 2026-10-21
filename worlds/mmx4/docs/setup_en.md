@@ -58,7 +58,7 @@ There are 2 ways to connect
 * To change this:
 	* PSX -> Settings -> Sync Settings -> Virtual Port 1 -> Digital Gamepad
 
-### My character keeps dying when I pick up health and there are these splotches in the top left corner
+### My character keeps dying in one hit/when I pick up health and there are these black splotches in the top left corner instead of my health bar
 * Something in the chain of connections is not connected to the next
 * Check that:
 	* The Lua script is running

@@ -9,7 +9,6 @@ if TYPE_CHECKING:
 ZERO_EXCLUDED_LOCATIONS = {
     "Cyber Peacock Heart Tank",
     "Cyber Peacock Sub Tank",
-    "Body Upgrade",
     "Memorial Hall Colonel Defeated",
 }
 

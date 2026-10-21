@@ -157,19 +157,23 @@ def set_rules(world: "MMX4World"):
 
         # Magma Dragoon
         add_rule(world.multiworld.get_location("Body Upgrade", player),
-                 lambda state: state.has("Lightning Web", player)
-                 and state.has("Twin Slasher", player)
+                 lambda state: state.has("Twin Slasher", player)
                  and (state.has("Plasma Shot Upgrade", player) or state.has("Stock Charge Upgrade", player)))
+    else:
 
-    elif did_include_pickup_locations(world):
-        # Zero cannot damage the Intro boss if Soul Body is acquired early
-        # so we limit Soul Body to local only and restrict from being on the Intro Stage pickups :/ Thanks Capcom
-        for location_name in (
-            "Intro Stage Life Energy (1)",
-            "Intro Stage Max Life Energy (1)",
-            "Intro Stage 1 Up (1)",
-        ):
-            forbid_item(world.multiworld.get_location(location_name, player), "Soul Body", player)
+        # Magma Dragoon
+        add_rule(world.multiworld.get_location("Body Upgrade", player),
+                 lambda state: state.has("Twin Slasher", player))
+
+        if did_include_pickup_locations(world):
+            # Zero cannot damage the Intro boss if Soul Body is acquired early
+            # so we limit Soul Body to local only and restrict from being on the Intro Stage pickups :/ Thanks Capcom
+            for location_name in (
+                "Intro Stage Life Energy (1)",
+                "Intro Stage Max Life Energy (1)",
+                "Intro Stage 1 Up (1)",
+            ):
+                forbid_item(world.multiworld.get_location(location_name, player), "Soul Body", player)
 
     # Web Spider Locations
     add_rule(world.multiworld.get_location("Web Spider Heart Tank", player),
