@@ -21,9 +21,10 @@ class Character(Choice):
     default = 0
 
 
-class EnergyLink(DefaultOnToggle):
+class EnergyLink(Toggle):
     """
     Enable EnergyLink support. When enabled, the client can spend EnergyLink to restore current HP.
+    1 HP costs 500,000,000 energy, the same rate as Mega Man 2 and Mega Man X3.
     """
     display_name = "Energy Link"
 
@@ -39,8 +40,9 @@ class DamageLink(Toggle):
 
 class DeathLinkAmnesty(Range):
     """
-    Number of lives to restore after sending or receiving a DeathLink.
-    This prevents DeathLink from immediately causing repeated game overs.
+    Number of spare lives given at the start, after receiving a DeathLink, and after a game over.
+    A DeathLink is only sent when you get a game over.
+    Receiving the EX Tank will increase this by 2.
     """
     display_name = "DeathLink Amnesty"
     range_start = 1
@@ -48,22 +50,11 @@ class DeathLinkAmnesty(Range):
     default = 3
 
 
-class EnergyLinkAutoHeal(DefaultOnToggle):
+class EnergyLinkAutoHeal(Toggle):
     """
     Automatically spend EnergyLink to heal missing HP during gameplay.
     """
     display_name = "Energy Link Auto Heal"
-
-
-class EnergyLinkCostPerHP(Range):
-    """
-    EnergyLink cost for each HP point restored by auto heal.
-    """
-    display_name = "Energy Link Cost Per HP"
-    range_start = 1
-    range_end = 100
-    default = 5
-
 
 
 class InfiniteNovaStrike(Toggle):
@@ -344,7 +335,6 @@ class MMX4Options(StartInventoryFromPoolMixin, PerGameCommonOptions):
     energy_link: EnergyLink
     death_link_amnesty: DeathLinkAmnesty
     energy_link_auto_heal: EnergyLinkAutoHeal
-    energy_link_cost_per_hp: EnergyLinkCostPerHP
     infinite_nova_strike: InfiniteNovaStrike
 
     enable_boss_item_requirements: EnableBossItemRequirements
@@ -363,6 +353,6 @@ class MMX4Options(StartInventoryFromPoolMixin, PerGameCommonOptions):
 
 option_groups: Dict[str, List[Any]] = {
     "General Options": [PickupSanity, Character],
-    "Link Options": [DeathLink, DeathLinkAmnesty, DamageLink, EnergyLink, EnergyLinkAutoHeal, EnergyLinkCostPerHP, InfiniteNovaStrike],
+    "Link Options": [DeathLink, DeathLinkAmnesty, DamageLink, EnergyLink, EnergyLinkAutoHeal, InfiniteNovaStrike],
     #"Trap Options": [TrapChance, ForcefemTrapWeight, SpeedChangeTrapWeight]
 }

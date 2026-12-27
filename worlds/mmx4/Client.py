@@ -2,16 +2,12 @@ import asyncio
 import logging
 import time
 import uuid
-from typing import TYPE_CHECKING
 
+import Utils
+from CommonClient import ClientCommandProcessor, CommonContext, get_base_parser, gui_enabled, server_loop
 from NetUtils import ClientStatus
 
-import worlds._bizhawk as bizhawk
-from worlds._bizhawk.client import BizHawkClient
-from worlds._bizhawk import get_memory_size
-
-if TYPE_CHECKING:
-    from worlds._bizhawk.context import BizHawkClientContext
+from . import DuckStation as emu
 
 logger = logging.getLogger("Client")
 
@@ -37,10 +33,15 @@ ADDRESS_SELECT_PRESSED = 0x166C09
 # SELECTED WEAPON
 ADDRESS_WEAPON_SELECTED = 0x14195B
 
-# DamageLink conversion. Matches Mega Man X community DamageLink behavior:
-# 10 shared-damage points = 1 MMX4 HP.
+# DamageLink conversion: 10 shared "damage_points" = 1 MMX4 HP.
 DAMAGE_LINK_POINTS_PER_HP = 10
 DAMAGE_LINK_NORMAL_CAP_POINTS = 120
+
+# EnergyLink units per 1 HP. Same rate as the Mega Man 2 and Mega Man X3 worlds.
+ENERGY_LINK_EXCHANGE_RATE = 500_000_000
+
+# Value of ADDRESS_ACTION_STATE while the player is dying.
+ACTION_STATE_DEAD = 0x03
 
 # Location ids that are awarded by boss/stage defeat flags.
 # When one of these appears newly, MMX4 is entering a clear/results flow where
@@ -64,9 +65,9 @@ ENERGY_LINK_PICKUP_VALUES = {
     ITEM_LARGE_ENERGY: 20,
     ITEM_SMALL_WEAPON_ENERGY: 3,
     ITEM_LARGE_WEAPON_ENERGY: 10,
-    14575304: 100,  # Extra Life filler item
-    14575116: 100,  # Extra Lives Tank AP item
-    14575114: 150,  # Sub Tank AP item
+    14575304: 28,  # Extra Life filler item
+    14575116: 28,  # Extra Lives Tank AP item
+    14575114: 32,  # Sub Tank AP item
 }
 
 # Item-data pointers written by the MMX4 patch when in-game pickups are collected.
@@ -133,13 +134,13 @@ REPEATABLE_PICKUP_ENERGY_VALUES = {
     14574229: 20, 14574230: 20, 14574231: 20, 14574235: 20,
     14574212: 3, 14574214: 3, 14574215: 3, 14574234: 3,
     14574227: 10, 14574236: 10,
-    14574202: 100, 14574218: 100, 14574225: 100,  # 1 Ups
-    14574131: 100,  # Extra Lives Tank check
+    14574202: 28, 14574218: 28, 14574225: 28,  # 1 Ups
+    14574131: 28,  # Extra Lives Tank check
 }
 
 ONCE_PICKUP_ENERGY_VALUES = {
-    14574107: 150,  # Cyber Peacock Sub Tank check
-    14574121: 150,  # Jet Stingray Sub Tank check
+    14574107: 32,  # Cyber Peacock Sub Tank check
+    14574121: 32,  # Jet Stingray Sub Tank check
 }
 
 ITEM_ID_TO_NAME = {
@@ -176,9 +177,9 @@ ITEM_ID_TO_NAME = {
     14575400: "Victory",
 }
 
-class MMX4Client(BizHawkClient):
+class MMX4Client:
+    """The game logic: reads PlayStation RAM and talks to the server."""
     game = "Mega Man X4"
-    system = "PSX"
     weapon = 0
 
     def __init__(self) -> None:
@@ -213,6 +214,9 @@ class MMX4Client(BizHawkClient):
         self.current_max_hp = 32
         self.current_energy_pool = 0
         self.was_in_level = False
+        self.was_alive = False
+        self.restore_lives_pending = False
+        self.pickup_log_baselined = False
         self.inventory_tab = None
         self.inventory_box = None
         self.inventory_expanded = True
@@ -221,30 +225,34 @@ class MMX4Client(BizHawkClient):
         self.last_bosses_defeated_bytes = None
         self.previous_defeated_locations_seen = set()
         self.stage_clear_suppress_until_positive_hp = False
+        self.weapon = 0
+        self.read_results = []
+        self.hp_changed = False
+        self.lives_changed = False
+        self.hp_to_write = 0
+        self.lives_to_write = 0
 
-    async def validate_rom(self, ctx: "BizHawkClientContext") -> bool:
+    async def validate_rom(self, memory) -> bool:
+        """True while the patched game is what is loaded in this DuckStation."""
         try:
-            # Check memory size first
-            if (await get_memory_size(ctx.bizhawk_ctx, self.ram)) < 0x0F1870:
-                return False
-            # Check ROM name/patch version
-            rom_name = ((await bizhawk.read(ctx.bizhawk_ctx, [(ADDRESS_PATCH_NAME, 0x10, self.ram)]))[0])
-            rom_name = rom_name.decode("ascii")
-            if rom_name != "MMX4_ARCHIPELAGO":
-                return False  # Not our patched ROM
-        except bizhawk.RequestFailedError:
-            return False  # Not able to get a response, say no for now
+            rom_name = (await emu.read(memory, [(ADDRESS_PATCH_NAME, 0x10, self.ram)]))[0]
+        except emu.RequestFailedError:
+            return False
+        return rom_name == b"MMX4_ARCHIPELAGO"
 
-        ctx.game = self.game
-        ctx.items_handling = 0b111
-        ctx.want_slot_data = True
-        return True
+    def reset_game_state(self) -> None:
+        """Forget what was read from a game that is no longer loaded."""
+        self.was_alive = False
+        self.last_hp = None
+        self.last_life_count = None
+        self.last_bosses_defeated_bytes = None
+        self.pickup_log_baselined = False
+        self.pending_damage = 0
 
     def on_package(self, ctx, cmd: str, args: dict) -> None:
         if cmd == "Connected":
             self.slot_data = args.get("slot_data", {}) or {}
-            self._register_heal_command(ctx)
-
+            self.processed_energy_item_count = 0
             if self.slot_data.get("death_link", False):
                 ctx.tags.add("DeathLink")
 
@@ -285,8 +293,7 @@ class MMX4Client(BizHawkClient):
                 # Incoming DamageLink is measured in shared-damage points.
                 # 10 points converts into 1 MMX4 HP of damage. Remainders are
                 # kept so several small hits can eventually cross the threshold.
-                amount = int(data.get("amount", data.get("damage", 1)) or 1)
-                self.pending_damage += max(1, amount)
+                self.pending_damage += max(0, int(data.get("damage_points", 0) or 0))
 
     def _slot_option_enabled(self, name: str) -> bool:
         return bool((self.slot_data or {}).get(name, False))
@@ -302,27 +309,35 @@ class MMX4Client(BizHawkClient):
         extra_tank_bonus = max(0, int(getattr(self, "extra_lives_tank_count", 0))) * 2
         return max(1, min(255, base_amnesty + extra_tank_bonus))
 
-    async def _read_current_hp(self, ctx: "BizHawkClientContext") -> int:
-        return (await bizhawk.read(ctx.bizhawk_ctx, [(ADDRESS_CURRENT_HEALTH, 1, self.ram)]))[0][0]
+    async def _read_current_hp(self, ctx: "MMX4Context") -> int:
+        return (await emu.read(ctx.emu, [(ADDRESS_CURRENT_HEALTH, 1, self.ram)]))[0][0]
 
-    async def _read_life_count(self, ctx: "BizHawkClientContext") -> int:
-        return (await bizhawk.read(ctx.bizhawk_ctx, [(ADDRESS_LIFE_COUNT, 1, self.ram)]))[0][0]
+    async def _read_life_count(self, ctx: "MMX4Context") -> int:
+        return (await emu.read(ctx.emu, [(ADDRESS_LIFE_COUNT, 1, self.ram)]))[0][0]
 
-    async def _write_life_count(self, ctx: "BizHawkClientContext", value: int) -> None:
-        await bizhawk.write(ctx.bizhawk_ctx, [(ADDRESS_LIFE_COUNT, [max(0, min(255, int(value)))], self.ram)])
+    async def _write_life_count(self, ctx: "MMX4Context", value: int) -> None:
+        await emu.write(ctx.emu, [(ADDRESS_LIFE_COUNT, [max(0, min(255, int(value)))], self.ram)])
 
-    async def _write_current_hp(self, ctx: "BizHawkClientContext", value: int) -> None:
-        await bizhawk.write(ctx.bizhawk_ctx, [(ADDRESS_CURRENT_HEALTH, [max(0, min(255, int(value)))], self.ram)])
+    async def _write_current_hp(self, ctx: "MMX4Context", value: int) -> None:
+        await emu.write(ctx.emu, [(ADDRESS_CURRENT_HEALTH, [max(0, min(255, int(value)))], self.ram)])
 
-    async def _force_player_death(self, ctx: "BizHawkClientContext") -> None:
+    async def _write_life_count_delayed(self, value: int) -> None:
+        self.lives_changed = True
+        self.lives_to_write = [max(0, min(255, int(value)))]
+
+    async def _write_current_hp_delayed(self, value: int) -> None:
+        self.hp_changed = True
+        self.hp_to_write = [max(0, min(255, int(value)))]
+
+    async def _force_player_death(self, ctx: "MMX4Context") -> None:
         # MMX4 action / animation state 0x03 is the dying/dead state.
         # This is more reliable for received DeathLink than only setting HP to 0.
-        await bizhawk.write(ctx.bizhawk_ctx, [(ADDRESS_ACTION_STATE, [0x03], self.ram)])
+        await emu.write(ctx.emu, [(ADDRESS_ACTION_STATE, [0x03], self.ram)])
 
-    def _energy_key(self, ctx: "BizHawkClientContext") -> str:
+    def _energy_key(self, ctx: "MMX4Context") -> str:
         return f"EnergyLink{ctx.team}"
 
-    def _get_energy_pool(self, ctx: "BizHawkClientContext") -> int:
+    def _get_energy_pool(self, ctx: "MMX4Context") -> int:
         try:
             self.current_energy_pool = int(ctx.stored_data.get(self._energy_key(ctx), 0) or 0)
         except (TypeError, ValueError, AttributeError):
@@ -352,43 +367,57 @@ class MMX4Client(BizHawkClient):
         self.ignore_next_death = False
         logger.info("MMX4 stage clear/loading window detected; pausing DamageLink and EnergyLink transition effects.")
 
-    async def _add_energy_to_pool(self, ctx: "BizHawkClientContext", amount: int) -> None:
+    async def _add_energy_to_pool(self, ctx: "MMX4Context", amount: int) -> None:
         if amount <= 0 or not self._slot_option_enabled("energy_link"):
             return
 
-        energy_key = self._energy_key(ctx)
         await ctx.send_msgs([{
             "cmd": "Set",
-            "key": energy_key,
+            "key": self._energy_key(ctx),
             "default": 0,
             "want_reply": True,
-            "operations": [{"operation": "add", "value": int(amount)}]
+            "operations": [{"operation": "add", "value": int(amount) * ENERGY_LINK_EXCHANGE_RATE}]
         }])
-        self.current_energy_pool = self._get_energy_pool(ctx) + int(amount)
-        logger.info(f"Added {amount} EnergyLink from MMX4 energy pickup. Pool is now about {self.current_energy_pool}.")
+        logger.info(f"Deposited {amount} HP of energy into EnergyLink.")
         self._update_inventory_tab_safe(ctx)
 
-    async def _process_energy_pickups(self, ctx: "BizHawkClientContext") -> None:
+    async def _spend_energy(self, ctx: "MMX4Context", hp: int) -> None:
+        await ctx.send_msgs([{
+            "cmd": "Set",
+            "key": self._energy_key(ctx),
+            "default": 0,
+            "want_reply": True,
+            "operations": [
+                {"operation": "add", "value": -hp * ENERGY_LINK_EXCHANGE_RATE},
+                {"operation": "max", "value": 0},
+            ]
+        }])
+
+    async def _process_energy_pickups(self, ctx: "MMX4Context") -> None:
         if not self._slot_option_enabled("energy_link"):
-            self.processed_energy_item_count = len(ctx.items_received)
             return
 
-        # Process each received AP item only once per client instance. Using the
-        # network item's item/location/player tuple prevents old inventory from
-        # being paid again every watcher tick or reconnect.
-        for index, item in enumerate(getattr(ctx, "items_received", []) or []):
-            key = (index, getattr(item, "item", None), getattr(item, "location", None), getattr(item, "player", None))
-            if key in self.processed_energy_item_keys:
-                continue
-            self.processed_energy_item_keys.add(key)
+        # The number of items already paid into the pool is kept in server data
+        # storage, so restarting or reconnecting the client never pays twice.
+        key = f"MMX4EnergyPaid_{ctx.team}_{ctx.slot}"
+        ctx.set_notify(key)
+        if key not in ctx.stored_data:
+            return  # wait for the server to answer
 
-            amount = ENERGY_LINK_PICKUP_VALUES.get(item.item, 0)
-            if amount:
-                await self._add_energy_to_pool(ctx, amount)
+        items = ctx.items_received
+        paid = max(self.processed_energy_item_count, ctx.stored_data[key] or 0)
+        if len(items) <= paid:
+            return
 
-        self.processed_energy_item_count = len(ctx.items_received)
+        amount = sum(ENERGY_LINK_PICKUP_VALUES.get(item.item, 0) for item in items[paid:])
+        self.processed_energy_item_count = len(items)
+        await ctx.send_msgs([{
+            "cmd": "Set", "key": key, "default": 0, "want_reply": True,
+            "operations": [{"operation": "max", "value": len(items)}]
+        }])
+        await self._add_energy_to_pool(ctx, amount)
 
-    async def _process_pickup_energy(self, ctx: "BizHawkClientContext", offset: int, item_data_location: int, loc_id: int) -> None:
+    async def _process_pickup_energy(self, ctx: "MMX4Context", offset: int, item_data_location: int, loc_id: int) -> None:
         if not self._slot_option_enabled("energy_link"):
             return
 
@@ -411,14 +440,14 @@ class MMX4Client(BizHawkClient):
         if amount:
             await self._add_energy_to_pool(ctx, amount)
 
-    def _received_item_counts(self, ctx: "BizHawkClientContext") -> dict[str, int]:
+    def _received_item_counts(self, ctx: "MMX4Context") -> dict[str, int]:
         counts: dict[str, int] = {}
         for item in getattr(ctx, "items_received", []) or []:
             name = ITEM_ID_TO_NAME.get(item.item, f"Unknown {item.item}")
             counts[name] = counts.get(name, 0) + 1
         return counts
 
-    def _inventory_lines(self, ctx: "BizHawkClientContext") -> list[str]:
+    def _inventory_lines(self, ctx: "MMX4Context") -> list[str]:
         player_name = ctx.player_names.get(ctx.slot, "Player") if getattr(ctx, "player_names", None) and ctx.slot else "Player"
         hp = "?" if self.current_hp is None else str(self.current_hp)
         lives = "?" if self.current_lives is None else str(self.current_lives)
@@ -427,11 +456,10 @@ class MMX4Client(BizHawkClient):
             f"Mega Man X4 - {player_name}",
             f"HP: {hp}/{max_hp}",
             f"DeathLink Amnesty: {self._deathlink_amnesty_value()} | Lives: {lives}",
-            f"EnergyLink Pool: {self.current_energy_pool}",
+            f"EnergyLink Pool: {self.current_energy_pool // ENERGY_LINK_EXCHANGE_RATE} HP",
             f"DeathLink: {'On' if self._slot_option_enabled('death_link') else 'Off'}",
             f"DamageLink: {'On' if self._slot_option_enabled('damage_link') else 'Off'}",
             f"Auto Heal: {'On' if self._slot_option_enabled('energy_link_auto_heal') else 'Off'}",
-            f"Cost Per HP: {(self.slot_data or {}).get('energy_link_cost_per_hp', 5)}",
             f"Infinite Nova: {'On' if self._slot_option_enabled('infinite_nova_strike') else 'Off'}",
             "",
             "Received Items:",
@@ -463,16 +491,15 @@ class MMX4Client(BizHawkClient):
             lines.append(f"  ...and {len(ordered_names) - 16} more")
         return lines
 
-    def _update_inventory_tab_safe(self, ctx: "BizHawkClientContext") -> None:
+    def _update_inventory_tab_safe(self, ctx: "MMX4Context") -> None:
         label = getattr(self, "inventory_tab", None)
         if label is not None:
             label.text = "\n".join(self._inventory_lines(ctx))
 
-    def attach_gui_tab(self, ctx: "BizHawkClientContext") -> None:
+    def attach_gui_tab(self, ctx: "MMX4Context") -> None:
         """Attach a compact inventory overlay to the Kivy Window.
 
-        The compiled Archipelago BizHawk client does not expose a normal tab
-        panel to APWorld clients, so this uses a small collapsible overlay. It
+        This uses a small collapsible overlay. It
         starts lower than the connection/server controls and can be collapsed by
         clicking the header so it does not sit over the main client UI.
         """
@@ -555,7 +582,7 @@ class MMX4Client(BizHawkClient):
 
         Clock.schedule_once(build_overlay, 0)
 
-    async def _show_energy_link_ui(self, ctx: "BizHawkClientContext", current_hp: int, max_health_value: int, force: bool = False) -> None:
+    async def _show_energy_link_ui(self, ctx: "MMX4Context", current_hp: int, max_health_value: int, force: bool = False) -> None:
         if not self._slot_option_enabled("energy_link"):
             return
 
@@ -564,8 +591,7 @@ class MMX4Client(BizHawkClient):
         self.current_max_hp = max_health_value
         self._update_inventory_tab_safe(ctx)
         now = time.time()
-        cost_per_hp = max(1, int((self.slot_data or {}).get("energy_link_cost_per_hp", 5) or 5))
-        message = f"EnergyLink: {pool} | HP: {current_hp}/{max_health_value} | Cost/HP: {cost_per_hp}"
+        message = f"EnergyLink: {pool // ENERGY_LINK_EXCHANGE_RATE} HP | HP: {current_hp}/{max_health_value}"
 
         # Only print/display when the visible status actually changes.
         # This prevents the client log from being spammed every watcher tick.
@@ -577,33 +603,8 @@ class MMX4Client(BizHawkClient):
         self.last_energy_ui_time = now
         logger.info(message)
 
-        # Newer BizHawk helper modules expose display_message. If this Archipelago
-        # version does not, the log line above still gives the client UI feedback.
-        display_message = getattr(bizhawk, "display_message", None)
-        if display_message is not None:
-            try:
-                await display_message(ctx.bizhawk_ctx, message)
-            except (bizhawk.RequestFailedError, TypeError, AttributeError):
-                pass
 
-    def _register_heal_command(self, ctx: "BizHawkClientContext") -> None:
-        """Register /heal with the AP client command processor when available."""
-        command_processor = getattr(ctx, "command_processor", None)
-        commands = getattr(command_processor, "commands", None)
-        if commands is None:
-            logger.warning("Could not register /heal command: command processor has no commands dictionary.")
-            return
-
-        def heal_command(raw_amount: str = "999"):
-            try:
-                asyncio.get_event_loop().create_task(self.command_heal(ctx, raw_amount))
-            except RuntimeError:
-                asyncio.run(self.command_heal(ctx, raw_amount))
-
-        commands["heal"] = heal_command
-        logger.info("Registered MMX4 /heal command. Use /heal or /heal <amount>.")
-
-    async def command_heal(self, ctx: "BizHawkClientContext", raw_amount: str = "999") -> None:
+    async def command_heal(self, ctx: "MMX4Context", raw_amount: str = "999") -> None:
         """Spend EnergyLink to heal current HP when auto-heal is disabled."""
         if not self._slot_option_enabled("energy_link"):
             logger.info("Cannot heal: EnergyLink is disabled for this slot.")
@@ -617,8 +618,8 @@ class MMX4Client(BizHawkClient):
 
         try:
             current_hp = await self._read_current_hp(ctx)
-        except bizhawk.RequestFailedError:
-            logger.info("Cannot heal: BizHawk is not connected or HP could not be read.")
+        except emu.RequestFailedError:
+            logger.info("Cannot heal: DuckStation is not connected or HP could not be read.")
             return
 
         max_hp = 32
@@ -630,60 +631,32 @@ class MMX4Client(BizHawkClient):
             logger.info("Cannot heal: current HP does not look like active level gameplay.")
             return
 
-        energy_key = self._energy_key(ctx)
         pool = self._get_energy_pool(ctx)
-        cost_per_hp = max(1, int((self.slot_data or {}).get("energy_link_cost_per_hp", 5) or 5))
         missing_hp = max(0, max_hp - current_hp)
-        max_affordable = pool // cost_per_hp
+        max_affordable = pool // ENERGY_LINK_EXCHANGE_RATE
         heal_amount = min(amount, missing_hp, max_affordable)
 
         if heal_amount <= 0:
-            logger.info(f"Cannot heal: HP {current_hp}/{max_hp}, EnergyLink pool {pool}, cost/HP {cost_per_hp}.")
+            logger.info(f"Cannot heal: HP {current_hp}/{max_hp}, EnergyLink pool {pool // ENERGY_LINK_EXCHANGE_RATE} HP.")
             return
 
-        await ctx.send_msgs([{
-            "cmd": "Set",
-            "key": energy_key,
-            "operations": [{"operation": "add", "value": -(heal_amount * cost_per_hp)}],
-            "want_reply": True
-        }])
+        await self._spend_energy(ctx, heal_amount)
 
         await self._write_current_hp(ctx, current_hp + heal_amount)
         self.current_hp = current_hp + heal_amount
         self.current_max_hp = max_hp
-        self.current_energy_pool = max(0, pool - heal_amount * cost_per_hp)
         self._update_inventory_tab_safe(ctx)
-        logger.info(f"Healed {heal_amount} HP for {heal_amount * cost_per_hp} EnergyLink. HP is now {current_hp + heal_amount}/{max_hp}.")
+        logger.info(f"Healed {heal_amount} HP from EnergyLink. HP is now {current_hp + heal_amount}/{max_hp}.")
 
-    async def _notify_deathlink_enabled(self, ctx: "BizHawkClientContext") -> None:
-        if not self._slot_option_enabled("death_link") or ctx.finished_game:
-            return
-
-        now = time.time()
-        if now - self.last_deathlink_enabled_notice_time < 2.0:
-            return
-
-        self.last_deathlink_enabled_notice_time = now
-        message = "DeathLink is now enabled"
-        logger.info(message)
-
-        display_message = getattr(bizhawk, "display_message", None)
-        if display_message is not None:
-            try:
-                await display_message(ctx.bizhawk_ctx, message)
-            except (bizhawk.RequestFailedError, TypeError, AttributeError):
-                pass
-
-    async def _handle_link_features(self, ctx: "BizHawkClientContext", max_health_value: int) -> None:
-        current_hp = await self._read_current_hp(ctx)
-        current_lives = await self._read_life_count(ctx)
+    async def _handle_link_features(self, ctx: "MMX4Context", max_health_value: int) -> None:
+        current_hp = self.read_results[4][0]
+        current_lives = self.read_results[5][0]
         self.current_hp = current_hp
         self.current_lives = current_lives
         self.current_max_hp = max_health_value
         self._get_energy_pool(ctx)
 
         # Stage-clear / loading precautions only pause DamageLink and EnergyLink.
-        # DeathLink no longer uses HP or stage-clear suppression; it only checks lives.
         in_stage_transition = False
         if self.stage_clear_suppress_until_positive_hp:
             if 0 < current_hp <= max_health_value:
@@ -695,22 +668,29 @@ class MMX4Client(BizHawkClient):
         if time.time() < self.stage_clear_cooldown_until and current_hp <= 0:
             in_stage_transition = True
 
-        # First intro/tutorial level load: seed the life counter with the configured
-        # DeathLink amnesty. This only runs once per client launch, and it waits
-        # until HP looks like active gameplay so it does not write during menus.
-        if (
+        action_state = self.read_results[6][0]
+        alive = 0 < current_hp <= max_health_value and action_state != ACTION_STATE_DEAD
+        # A death is the first tick in the dead state after live gameplay, so
+        # menus and the title screen can never count as one.
+        died = self.was_alive and action_state == ACTION_STATE_DEAD
+        if alive:
+            self.was_alive = True
+        elif died:
+            self.was_alive = False
+
+        # First level load, and the first load after a game over: set the life
+        # counter to the configured DeathLink amnesty.
+        if alive and (
             not self.initial_tutorial_amnesty_applied
-            and current_hp > 0
-            and current_hp <= max_health_value
+            or (self.restore_lives_pending and self._slot_option_enabled("death_link"))
         ):
             amnesty_lives = self._deathlink_amnesty_value()
-            await self._write_life_count(ctx, amnesty_lives)
+            await self._write_life_count_delayed(amnesty_lives)
             current_lives = amnesty_lives
             self.current_lives = current_lives
-            self.deathlink_amnesty_lives = amnesty_lives
-            self.last_life_count = current_lives
             self.initial_tutorial_amnesty_applied = True
-            logger.info(f"First tutorial level load detected; set MMX4 lives to DeathLink amnesty value: {amnesty_lives}.")
+            self.restore_lives_pending = False
+            logger.info(f"Set MMX4 lives to DeathLink amnesty value: {amnesty_lives}.")
 
         await self._show_energy_link_ui(ctx, current_hp, max_health_value)
 
@@ -723,12 +703,13 @@ class MMX4Client(BizHawkClient):
 
             # Fill lives before forcing the death, then keep reapplying below for a
             # few seconds because MMX4 may decrement the counter during the death flow.
-            await self._write_life_count(ctx, amnesty_lives)
+            await self._write_life_count_delayed(amnesty_lives)
             await self._force_player_death(ctx)
             current_lives = amnesty_lives
             self.current_lives = current_lives
-            self.deathlink_amnesty_lives = amnesty_lives
             self.last_life_count = current_lives
+            self.was_alive = False  # this death must not be sent back out
+            self.last_hp = None
             logger.info(f"Received DeathLink; forced MMX4 death and reset lives to amnesty value: {amnesty_lives}.")
             self._update_inventory_tab_safe(ctx)
             return
@@ -737,41 +718,18 @@ class MMX4Client(BizHawkClient):
         if self.pending_life_reset_until and time.time() < self.pending_life_reset_until:
             reset_value = max(1, int(self.pending_life_reset_value or self._deathlink_amnesty_value()))
             if current_lives < reset_value:
-                await self._write_life_count(ctx, reset_value)
+                await self._write_life_count_delayed(reset_value)
                 current_lives = reset_value
                 self.current_lives = current_lives
-                self.last_life_count = current_lives
-        elif self.pending_life_reset_until and time.time() >= self.pending_life_reset_until:
+        elif self.pending_life_reset_until:
             self.pending_life_reset_until = 0.0
             self.pending_life_reset_value = 0
 
-        if self.pending_damage > 0 and not in_stage_transition:
-            damage_points = int(self.pending_damage) + int(self.pending_damage_point_remainder)
-            self.pending_damage = 0
-            hp_damage = damage_points // DAMAGE_LINK_POINTS_PER_HP
-            self.pending_damage_point_remainder = damage_points % DAMAGE_LINK_POINTS_PER_HP
-            if hp_damage > 0:
-                self.ignore_next_damage = True
-                current_hp = max(0, current_hp - hp_damage)
-                await self._write_current_hp(ctx, current_hp)
-                self.current_hp = current_hp
-        elif self.pending_damage > 0 and in_stage_transition:
-            # Do not let queued shared damage apply during stage loading / clear transitions.
-            self.pending_damage = 0
-            self.pending_damage_point_remainder = 0
-
-        # DeathLink is based only on the MMX4 life counter. HP and stage transitions do not block it.
-        # If lives hit 0, send DeathLink first, then refill lives to the current amnesty value.
-        if (
-            self.last_life_count is not None
-            and self._slot_option_enabled("death_link")
-            and not ctx.finished_game
-            and self.last_life_count > 0
-            and current_lives <= 0
-        ):
-            amnesty_lives = self._deathlink_amnesty_value()
-
-            if time.time() >= self.deathlink_suppress_outgoing_until:
+        # DeathLink is sent on a game over: dying with no spare lives left.
+        # last_life_count is the value from before this death.
+        if died and self.last_life_count == 0:
+            self.restore_lives_pending = True
+            if self._slot_option_enabled("death_link") and not ctx.finished_game:
                 await ctx.send_msgs([{
                     "cmd": "Bounce",
                     "tags": ["DeathLink"],
@@ -779,86 +737,75 @@ class MMX4Client(BizHawkClient):
                         "time": time.time(),
                         "uuid": self.damage_link_uuid,
                         "source": ctx.player_names[ctx.slot],
-                        "cause": "ran out of lives in Mega Man X4"
+                        "cause": f"{ctx.player_names[ctx.slot]} got a game over in Mega Man X4"
                     }
                 }])
-                logger.info("Sent DeathLink for Mega Man X4 lives reaching 0.")
+                logger.info("Sent DeathLink for a Mega Man X4 game over.")
+
+        # DamageLink outgoing. Runs before auto-heal so healing cannot hide a hit.
+        if (
+            self._slot_option_enabled("damage_link")
+            and not in_stage_transition
+            and self.last_hp is not None
+            and current_hp < self.last_hp
+            # A forced DeathLink death empties HP; do not share that as damage.
+            and not (current_hp == 0 and time.time() < self.deathlink_suppress_outgoing_until)
+        ):
+            damage_points = (self.last_hp - current_hp) * DAMAGE_LINK_POINTS_PER_HP
+            if current_hp > 0:
+                damage_points = min(damage_points, DAMAGE_LINK_NORMAL_CAP_POINTS)
+            await ctx.send_msgs([{
+                "cmd": "Bounce",
+                "tags": ["SharedDamage"],
+                "data": {
+                    "time": time.time(),
+                    "uuid": self.damage_link_uuid,
+                    "source": ctx.player_names[ctx.slot],
+                    "damage_points": damage_points,
+                    "cause": f"{ctx.player_names[ctx.slot]} took damage in Mega Man X4"
+                }
+            }])
+
+        # DamageLink incoming. Only applied during live gameplay; dropped otherwise.
+        if self.pending_damage > 0:
+            if alive and not in_stage_transition:
+                damage_points = self.pending_damage + self.pending_damage_point_remainder
+                hp_damage, self.pending_damage_point_remainder = divmod(damage_points, DAMAGE_LINK_POINTS_PER_HP)
+                if hp_damage > 0:
+                    current_hp = max(0, current_hp - hp_damage)
+                    await self._write_current_hp_delayed(current_hp)
+                    self.current_hp = current_hp
+                    if current_hp == 0:
+                        # Writing 0 HP alone does not start the death sequence.
+                        await self._force_player_death(ctx)
             else:
-                logger.info("MMX4 lives reached 0 from received DeathLink; outgoing DeathLink suppressed.")
-
-            await self._write_life_count(ctx, amnesty_lives)
-            current_lives = amnesty_lives
-            self.current_lives = current_lives
-            self.deathlink_amnesty_lives = amnesty_lives
-            self.pending_life_reset_value = amnesty_lives
-            self.pending_life_reset_until = time.time() + 4.0
-            logger.info(f"Reset MMX4 lives to DeathLink amnesty value: {amnesty_lives}.")
-
-            self.last_life_count = current_lives
-            self.last_hp = current_hp
-            self._update_inventory_tab_safe(ctx)
-            return
-
-        if current_lives > 0:
-            self.deathlink_amnesty_lives = self._deathlink_amnesty_value()
+                self.pending_damage_point_remainder = 0
+            self.pending_damage = 0
 
         # EnergyLink auto-heal only runs while alive and outside loading/stage-clear transitions.
         if (
             self._slot_option_enabled("energy_link")
             and self._slot_option_enabled("energy_link_auto_heal")
             and not in_stage_transition
+            and alive
             and current_hp > 0
-            and current_lives > 0
         ):
-            energy_key = self._energy_key(ctx)
             pool = self._get_energy_pool(ctx)
-            cost_per_hp = max(1, int((self.slot_data or {}).get("energy_link_cost_per_hp", 5) or 5))
-            missing_hp = max(0, max_health_value - current_hp)
-            heal_amount = min(missing_hp, pool // cost_per_hp)
+            heal_amount = min(max_health_value - current_hp, pool // ENERGY_LINK_EXCHANGE_RATE)
             if heal_amount > 0:
-                await ctx.send_msgs([{
-                    "cmd": "Set",
-                    "key": energy_key,
-                    "operations": [{"operation": "add", "value": -(heal_amount * cost_per_hp)}],
-                    "want_reply": True
-                }])
+                await self._spend_energy(ctx, heal_amount)
                 current_hp += heal_amount
                 self.current_hp = current_hp
-                self.current_energy_pool = max(0, pool - heal_amount * cost_per_hp)
-                await self._write_current_hp(ctx, current_hp)
+                await self._write_current_hp_delayed(current_hp)
 
-        # DamageLink still uses HP loss, but it is disabled during transition screens.
-        if not in_stage_transition and self.last_hp is not None:
-            if self._slot_option_enabled("damage_link") and current_hp < self.last_hp:
-                hp_lost = self.last_hp - current_hp
-                if self.ignore_next_damage:
-                    self.ignore_next_damage = False
-                else:
-                    damage_points = hp_lost * DAMAGE_LINK_POINTS_PER_HP
-                    if current_hp > 0:
-                        damage_points = min(damage_points, DAMAGE_LINK_NORMAL_CAP_POINTS)
-                    await ctx.send_msgs([{
-                        "cmd": "Bounce",
-                        "tags": ["SharedDamage"],
-                        "data": {
-                            "time": time.time(),
-                            "uuid": self.damage_link_uuid,
-                            "source": ctx.player_names[ctx.slot],
-                            "amount": damage_points,
-                            "cause": "took damage in Mega Man X4"
-                        }
-                    }])
-
-        if not in_stage_transition:
-            self.last_hp = current_hp
-        else:
-            self.last_hp = None
-            self.ignore_next_damage = False
-
-        self.last_life_count = current_lives
+        self.last_hp = None if in_stage_transition else current_hp
+        # Only remember the life counter while alive, so a decrement during the
+        # death animation cannot turn an ordinary death into a game over.
+        if alive:
+            self.last_life_count = current_lives
         self._update_inventory_tab_safe(ctx)
 
-    async def game_watcher(self, ctx: "BizHawkClientContext") -> None:
+    async def game_watcher(self, ctx: "MMX4Context") -> None:
         if ctx.server is None:
             return
 
@@ -888,6 +835,16 @@ class MMX4Client(BizHawkClient):
                 "operations": []
             }])
         try:
+            # Read Values
+            self.read_results = await emu.read(ctx.emu, [
+                (ADDRESS_ARMOR_PICKED_UP, 5, self.ram), # 0 = armor picked up
+                (ADDRESS_BOSSES_DEFEATED, 22, self.ram), # 1 = bosses defeated
+                (ADDRESS_WEAPON_SELECTED, 1, self.ram), # 2 = selected weapon
+                (ADDRESS_SELECT_PRESSED, 1, self.ram), # 3 = select pressed
+                (ADDRESS_CURRENT_HEALTH, 1, self.ram), # 4 = current health
+                (ADDRESS_LIFE_COUNT, 1, self.ram), # 5 = life count
+                (ADDRESS_ACTION_STATE, 1, self.ram) # 6 = action state
+                ]);
             await self.location_check(ctx)
             await self._process_energy_pickups(ctx)
             #await self.received_items_check(ctx)
@@ -967,11 +924,11 @@ class MMX4Client(BizHawkClient):
 
             override_weapon = False
             # Detect selected weapon to allow charging any weapon as long as you have either plasma shot or stock charge
-            if (await bizhawk.read(ctx.bizhawk_ctx, [(ADDRESS_WEAPON_SELECTED, 1, self.ram)]))[0][0] > 0 and unlocked_buster_value & 0b11 > 0:
+            if self.read_results[2][0] > 0 and unlocked_buster_value & 0b11 > 0:
                 override_weapon = True
 
             # Detect select press to switch between buster types
-            if (await bizhawk.read(ctx.bizhawk_ctx, [(ADDRESS_SELECT_PRESSED, 1, self.ram)]))[0][0] & 1 == 1:
+            if self.read_results[3][0] & 1 == 1:
                 self.weapon += 1
                 if self.weapon == 1 and unlocked_buster_value & 0b01 == 0:
                     self.weapon += 1
@@ -983,36 +940,43 @@ class MMX4Client(BizHawkClient):
             if self.weapon > 0 or override_weapon:
                 unlocked_armor_value |= 0b100
 
-            # Lock here before we do our edits
-            await bizhawk.lock(ctx.bizhawk_ctx)
-            # Write Weapons
-            await bizhawk.write(ctx.bizhawk_ctx, [(ADDRESS_WEAPONS_FLAGS, [unlocked_weapons_value], self.ram)])
-            # Write Armor
-            await bizhawk.write(ctx.bizhawk_ctx, [(ADDRESS_ARMOR_FLAGS, [unlocked_armor_value], self.ram)])
-            # Write Buster Type
-            await bizhawk.write(ctx.bizhawk_ctx, [(ADDRESS_ARMS_FLAGS, [self.weapon], self.ram)])
-            # Write Max Health
-            await bizhawk.write(ctx.bizhawk_ctx, [(ADDRESS_MAX_HEALTH, [max_health_value], self.ram)])
-            # Write Tanks
-            await bizhawk.write(ctx.bizhawk_ctx, [(ADDRESS_TANK_FLAGS, [unlocked_tanks_value], self.ram)])
-            # Write Stage Access
-            await bizhawk.write(ctx.bizhawk_ctx, [(ADDRESS_STAGE_ACCESS, stage_access_writes, self.ram)])
+# Collect our edits
+            addresses_to_write = [
+                (ADDRESS_WEAPONS_FLAGS, [unlocked_weapons_value], self.ram), # Weapons
+                (ADDRESS_ARMOR_FLAGS, [unlocked_armor_value], self.ram), # Armor
+                (ADDRESS_ARMS_FLAGS, [self.weapon], self.ram), # Buster Type
+                (ADDRESS_MAX_HEALTH, [max_health_value], self.ram), # Max Health
+                (ADDRESS_TANK_FLAGS, [unlocked_tanks_value], self.ram), # Tanks
+                (ADDRESS_STAGE_ACCESS, stage_access_writes, self.ram) # Stage Access
+                ]
+
             # Optional YAML setting: keep Nova Strike / Giga Attack energy full.
             if self._slot_option_enabled("infinite_nova_strike"):
-                await bizhawk.write(ctx.bizhawk_ctx, [(ADDRESS_NOVA_STRIKE_ENERGY, [0x30], self.ram)])
+                addresses_to_write.append((ADDRESS_NOVA_STRIKE_ENERGY, [0x30], self.ram)) # Infinite Nova Strike
+
+            # Energylink, Deathlink & Damagelink
             await self._handle_link_features(ctx, max_health_value)
-            await bizhawk.unlock(ctx.bizhawk_ctx)
+            if self.hp_changed:
+                self.hp_changed = False
+                addresses_to_write.append((ADDRESS_CURRENT_HEALTH, self.hp_to_write, self.ram))
+
+            if self.lives_changed:
+                self.lives_changed = False
+                addresses_to_write.append((ADDRESS_LIFE_COUNT, self.lives_to_write, self.ram))
+
+            # Write Values
+            await emu.write(ctx.emu, addresses_to_write)
             return
 
 
-        except bizhawk.RequestFailedError:
-            # The connector didn't respond. Exit handler and return to main loop to reconnect
+        except emu.RequestFailedError:
+            # DuckStation went away. The watcher loop will look for it again.
             pass
 
-    async def location_check(self, ctx: "BizHawkClientContext"):
+    async def location_check(self, ctx: "MMX4Context"):
         locs_to_send = set()
         # Read Armor Picked Up
-        unlocked_armor = (await bizhawk.read(ctx.bizhawk_ctx, [(ADDRESS_ARMOR_PICKED_UP, 5, self.ram)]))[0]
+        unlocked_armor = self.read_results[0]
         for i in range(0, 5):
             if unlocked_armor[i] > 0:
                 # Head
@@ -1032,7 +996,7 @@ class MMX4Client(BizHawkClient):
                     locs_to_send.add(14574102)
 
         # Read Bosses Defeated
-        defeated_bosses = (await bizhawk.read(ctx.bizhawk_ctx, [(ADDRESS_BOSSES_DEFEATED, 22, self.ram)]))[0]
+        defeated_bosses = self.read_results[1]
         if len(defeated_bosses) == 22:
             defeated_bosses_bytes = bytes(defeated_bosses)
             if self.last_bosses_defeated_bytes is not None:
@@ -1120,14 +1084,17 @@ class MMX4Client(BizHawkClient):
 
         # Read Items Picked Up
         offset = 0
-        while True:
-            items_picked_up = (await bizhawk.read(ctx.bizhawk_ctx, [(ADDRESS_ITEMS_PICKED_UP + offset, 4, self.ram)]))[0]
+        while offset < 0x1000:  # the log is short; never run away on garbage memory
+            items_picked_up = (await emu.read(ctx.emu, [(ADDRESS_ITEMS_PICKED_UP + offset, 4, self.ram)]))[0]
             item_data_location = int.from_bytes(items_picked_up, "little")
             if item_data_location == 0:
                 break
 
             loc_id_for_energy = PICKUP_POINTER_TO_LOCATION_ID.get(item_data_location)
-            if loc_id_for_energy is not None:
+            if not self.pickup_log_baselined:
+                # Entries already there when the client started were paid before.
+                self.processed_pickup_log_entries.add((offset, item_data_location))
+            elif loc_id_for_energy is not None:
                 await self._process_pickup_energy(ctx, offset, item_data_location, loc_id_for_energy)
 
             # Intro Stage
@@ -1243,6 +1210,10 @@ class MMX4Client(BizHawkClient):
                 locs_to_send.add(14574237)
             offset += 4
 
+        self.pickup_log_baselined = True
+        # Forget entries past the end so a cleared and refilled log pays again.
+        self.processed_pickup_log_entries = {e for e in self.processed_pickup_log_entries if e[0] < offset}
+
         defeated_locs_seen = locs_to_send.intersection(DEFEATED_LOCATION_IDS)
         if defeated_locs_seen:
             checked_locations = set(getattr(ctx, "checked_locations", set()) or set())
@@ -1259,11 +1230,120 @@ class MMX4Client(BizHawkClient):
             await ctx.send_msgs([{"cmd": "LocationChecks", "locations": list(locs_to_send)}])
         return
 
-    async def received_items_check(self, ctx: "BizHawkClientContext") -> None:
+    async def received_items_check(self, ctx: "MMX4Context") -> None:
         return
 
 
 
+class MMX4CommandProcessor(ClientCommandProcessor):
+    def _cmd_heal(self, amount: str = "999") -> None:
+        """Spend EnergyLink to heal: /heal or /heal <amount>"""
+        Utils.async_start(self.ctx.client.command_heal(self.ctx, amount))
+
+
+class MMX4Context(CommonContext):
+    game = "Mega Man X4"
+    items_handling = 0b111
+    want_slot_data = True
+    command_processor = MMX4CommandProcessor
+
+    def __init__(self, server_address, password):
+        super().__init__(server_address, password)
+        self.client = MMX4Client()
+        self.emu = None  # DuckStation memory, once the patched game is found
+
+    async def server_auth(self, password_requested: bool = False):
+        if password_requested and not self.password:
+            await super().server_auth(password_requested)
+        await self.get_username()
+        await self.send_connect()
+
+    def on_package(self, cmd: str, args: dict) -> None:
+        self.client.on_package(self, cmd, args)
+
+    def make_gui(self):
+        ui = super().make_gui()
+        ui.base_title = "Archipelago Mega Man X4 Client (DuckStation)"
+        return ui
+
+
+async def find_game(ctx: MMX4Context) -> str:
+    """Attaches ctx.emu to a DuckStation running the game. Returns a status message."""
+    status = "Waiting for DuckStation (with ExportSharedMemory turned on)..."
+    for memory in emu.open_instances():
+        if await ctx.client.validate_rom(memory):
+            ctx.emu = memory
+            ctx.client.reset_game_state()
+            return "Connected to Mega Man X4 in DuckStation."
+        memory.close()
+        status = "Found DuckStation. Waiting for the patched Mega Man X4 to load..."
+    return status
+
+
+async def game_loop(ctx: MMX4Context) -> None:
+    last_status = ""
+    while not ctx.exit_event.is_set():
+        try:
+            if ctx.emu is not None and not await ctx.client.validate_rom(ctx.emu):
+                ctx.emu.close()
+                ctx.emu = None
+            status = await find_game(ctx) if ctx.emu is None else last_status
+            if status != last_status:
+                logger.info(status)
+                last_status = status
+            if ctx.emu is not None and ctx.server is not None and ctx.slot is not None:
+                await ctx.client.game_watcher(ctx)
+        except Exception:
+            logger.exception("Error while watching the game")
+
+        try:
+            await asyncio.wait_for(ctx.exit_event.wait(), 0.25 if ctx.emu is not None else 2.0)
+        except asyncio.TimeoutError:
+            pass
+
+
+def start_game(patch_file: str) -> dict:
+    """Patches the ROM and opens it in DuckStation. Returns the patch's metadata."""
+    import Patch
+    import settings
+    try:
+        metadata, cue_file = Patch.create_rom_file(patch_file)
+    except Exception as error:
+        logger.exception(error)
+        Utils.messagebox("Error Patching Game", str(error), True)
+        return {}
+    try:
+        emu.launch(str(settings.get_settings().mmx4_options.duckstation_path), cue_file)
+    except Exception as error:
+        logger.exception(error)
+        logger.info(f"Could not start DuckStation. Open this file in it yourself: {cue_file}")
+    return metadata
+
+
 def launch_client(*args: str) -> None:
-    from worlds._bizhawk.context import launch
-    launch(*args)
+    async def main():
+        parser = get_base_parser()
+        parser.add_argument("patch_file", default="", type=str, nargs="?", help="Path to an .apmmx4 file")
+        options = parser.parse_args(args)
+
+        if options.patch_file:
+            server = start_game(options.patch_file).get("server")
+            if server:
+                options.connect = server
+
+        ctx = MMX4Context(options.connect, options.password)
+        ctx.server_task = asyncio.create_task(server_loop(ctx), name="ServerLoop")
+        if gui_enabled:
+            ctx.run_gui()
+        ctx.run_cli()
+        watcher = asyncio.create_task(game_loop(ctx), name="GameLoop")
+
+        await ctx.exit_event.wait()
+        await watcher
+        await ctx.shutdown()
+
+    Utils.init_logging("MMX4Client", exception_logger="Client")
+    import colorama
+    colorama.just_fix_windows_console()
+    asyncio.run(main())
+    colorama.deinit()

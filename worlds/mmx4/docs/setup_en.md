@@ -4,8 +4,7 @@
 
 * A legally acquired US ROM of Mega Man X4 for the Playstation
 * A legally acquired Playstation BIOS
-* [Bizhawk](https://github.com/TASEmulators/BizHawk/releases)
-* The patch file which can be found on the releases page - "MMX4_Archipelago.xdelta"
+* [DuckStation](https://github.com/stenzek/duckstation/releases) on Windows or Linux
 
 * The built-in Archipelago client, which can be installed [here](https://github.com/ArchipelagoMW/Archipelago/releases)
 
@@ -21,14 +20,42 @@ an experience customized for their taste, and different players in the same mult
 
 Check the releases page for the latest version of the YAML. Alternatively you can generate your own using the Archipelago Launcher.
 
-### Connect to the MultiServer
+## Connect to the MultiServer
+
+Run DuckStation once first and finish its setup (BIOS and controller), then close it.
 
 1. Install the APWorld
-2. Through the launcher run the Bizhawk Client tool
-3. Apply the XDelta patch to the ROM
-   * You can use this tool - https://kotcrab.github.io/xdelta-wasm/
-4. Run your Patched ROM in Bizhawk
-5. In Bizhawk open Tools/Lua Console
-6. In the Lua Console open connector_bizhawk_generic.lua which should be in:
-   * (Your Archipelago Installation Folder)/Data/Lua
-7. Connect to your created room through the Bizhawk Client Tool in the Archipelago Launcher
+2. Run your .apmmx4 file with the Archipelago Launcher
+3. The first time, you will be asked for your Mega Man X4 (USA) .bin file and your DuckStation program
+4. The client patches the game, starts DuckStation and connects. Enter your slot name in the client
+
+### Manual setup
+
+1. In DuckStation's `settings.ini`, with DuckStation closed, set:
+
+       [Hacks]
+       ExportSharedMemory = true
+
+2. Apply the XDelta patch to your ROM, for example with https://kotcrab.github.io/xdelta-wasm/
+3. Start the patched game in DuckStation
+4. Run the Mega Man X4 Client from the Archipelago Launcher and connect
+
+## FAQ
+
+### Help! My controller isn't working!
+* Mega Man X4 is from a time before analog sticks. In DuckStation's controller settings, set port 1 to Digital Controller
+
+### The client keeps waiting for DuckStation
+* Close DuckStation and open your .apmmx4 again, or set `ExportSharedMemory = true` as shown above
+* Don't run DuckStation as administrator unless the client does too
+
+### I don't have a .apmmx4 file
+* You are running an old version of the apworld
+* Either:
+	* Update to the newest apworld
+	* Use the manual setup instructions
+		* You might want to update your apworld anyway though after you're done
+
+### I only get the armor capsule in Cyber Peacock's stage
+* When playing as Zero, that's currently the way it is
+* The other locations don't have any items in them though, so don't worry about it
