@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import zipimport
+import zlib
 import time
 import uuid
 
@@ -217,10 +219,7 @@ class MMX4Client:
         self.was_alive = False
         self.restore_lives_pending = False
         self.pickup_log_baselined = False
-        self.inventory_tab = None
-        self.inventory_box = None
-        self.inventory_expanded = True
-        self.gui_tab_attach_tried = False
+        self.auto_heal_override = None  # set by /autoheal; otherwise the YAML option is used
         self.stage_clear_cooldown_until = 0.0
         self.last_bosses_defeated_bytes = None
         self.previous_defeated_locations_seen = set()
@@ -242,6 +241,8 @@ class MMX4Client:
 
     def reset_game_state(self) -> None:
         """Forget what was read from a game that is no longer loaded."""
+        self.current_hp = None
+        self.current_lives = None
         self.was_alive = False
         self.last_hp = None
         self.last_life_count = None
@@ -272,7 +273,6 @@ class MMX4Client:
                     self.current_energy_pool = int(args["keys"].get(energy_key, 0) or 0)
                 except (TypeError, ValueError):
                     self.current_energy_pool = 0
-                self._update_inventory_tab_safe(ctx)
 
         elif cmd == "Bounced" and "tags" in args and "data" in args:
             tags = args.get("tags", [])
@@ -365,7 +365,7 @@ class MMX4Client:
         self.last_hp = None
         self.ignore_next_damage = False
         self.ignore_next_death = False
-        logger.info("MMX4 stage clear/loading window detected; pausing DamageLink and EnergyLink transition effects.")
+        logger.debug("Stage clear/loading window; pausing DamageLink and EnergyLink.")
 
     async def _add_energy_to_pool(self, ctx: "MMX4Context", amount: int) -> None:
         if amount <= 0 or not self._slot_option_enabled("energy_link"):
@@ -378,8 +378,7 @@ class MMX4Client:
             "want_reply": True,
             "operations": [{"operation": "add", "value": int(amount) * ENERGY_LINK_EXCHANGE_RATE}]
         }])
-        logger.info(f"Deposited {amount} HP of energy into EnergyLink.")
-        self._update_inventory_tab_safe(ctx)
+        logger.debug(f"Deposited {amount} HP of energy into EnergyLink.")
 
     async def _spend_energy(self, ctx: "MMX4Context", hp: int) -> None:
         await ctx.send_msgs([{
@@ -447,167 +446,19 @@ class MMX4Client:
             counts[name] = counts.get(name, 0) + 1
         return counts
 
-    def _inventory_lines(self, ctx: "MMX4Context") -> list[str]:
-        player_name = ctx.player_names.get(ctx.slot, "Player") if getattr(ctx, "player_names", None) and ctx.slot else "Player"
-        hp = "?" if self.current_hp is None else str(self.current_hp)
-        lives = "?" if self.current_lives is None else str(self.current_lives)
-        max_hp = "?" if self.current_max_hp is None else str(self.current_max_hp)
-        lines = [
-            f"Mega Man X4 - {player_name}",
-            f"HP: {hp}/{max_hp}",
-            f"DeathLink Amnesty: {self._deathlink_amnesty_value()} | Lives: {lives}",
-            f"EnergyLink Pool: {self.current_energy_pool // ENERGY_LINK_EXCHANGE_RATE} HP",
-            f"DeathLink: {'On' if self._slot_option_enabled('death_link') else 'Off'}",
-            f"DamageLink: {'On' if self._slot_option_enabled('damage_link') else 'Off'}",
-            f"Auto Heal: {'On' if self._slot_option_enabled('energy_link_auto_heal') else 'Off'}",
-            f"Infinite Nova: {'On' if self._slot_option_enabled('infinite_nova_strike') else 'Off'}",
-            "",
-            "Received Items:",
-        ]
+    def auto_heal_enabled(self) -> bool:
+        if self.auto_heal_override is not None:
+            return self.auto_heal_override
+        return self._slot_option_enabled("energy_link_auto_heal")
 
-        counts = self._received_item_counts(ctx)
-        if not counts:
-            lines.append("  None yet")
-            return lines
-
-        # Keep the overlay readable. Important/progression items are displayed first,
-        # and repeated filler shows as Name xN instead of taking many rows.
-        preferred_order = [
-            "Lightning Web", "Aiming Laser", "Double Cyclone", "Rising Fire", "Ground Hunter", "Soul Body",
-            "Twin Slasher", "Frost Tower", "Helmet Upgrade", "Body Upgrade", "Plasma Shot Upgrade",
-            "Stock Charge Upgrade", "Legs Upgrade", "Heart Tank", "Sub Tank", "Weapon Energy Tank",
-            "Extra Lives Tank", "Web Spider Stage Access", "Cyber Peacock Stage Access", "Storm Owl Stage Access",
-            "Magma Dragoon Stage Access", "Jet Stingray Stage Access", "Split Mushroom Stage Access",
-            "Slash Beast Stage Access", "Frost Walrus Stage Access", "Small Energy", "Large Energy",
-            "Small Weapon Energy", "Large Weapon Energy", "Extra Life", "Victory",
-        ]
-        ordered_names = [name for name in preferred_order if name in counts]
-        ordered_names.extend(sorted(name for name in counts if name not in preferred_order))
-
-        for name in ordered_names[:16]:
-            count = counts[name]
-            lines.append(f"  {name}" if count == 1 else f"  {name} x{count}")
-        if len(ordered_names) > 16:
-            lines.append(f"  ...and {len(ordered_names) - 16} more")
-        return lines
-
-    def _update_inventory_tab_safe(self, ctx: "MMX4Context") -> None:
-        label = getattr(self, "inventory_tab", None)
-        if label is not None:
-            label.text = "\n".join(self._inventory_lines(ctx))
-
-    def attach_gui_tab(self, ctx: "MMX4Context") -> None:
-        """Attach a compact inventory overlay to the Kivy Window.
-
-        This uses a small collapsible overlay. It
-        starts lower than the connection/server controls and can be collapsed by
-        clicking the header so it does not sit over the main client UI.
-        """
-        if self.inventory_tab is not None:
-            return
-
-        from kivy.clock import Clock
-
-        def build_overlay(_dt):
-            if self.inventory_tab is not None:
-                return
-
-            from kivy.core.window import Window
-            from kivy.uix.boxlayout import BoxLayout
-            from kivy.uix.button import Button
-            from kivy.uix.label import Label
-            from kivy.uix.scrollview import ScrollView
-
-            width = 360
-            expanded_height = 330
-            collapsed_height = 34
-            box = BoxLayout(
-                orientation="vertical",
-                size_hint=(None, None),
-                size=(width, expanded_height),
-                x=max(0, Window.width - width - 12),
-                y=max(80, Window.height - expanded_height - 90),
-                padding=(6, 6),
-                spacing=3,
-            )
-            from kivy.graphics import Color, Rectangle
-            with box.canvas.before:
-                Color(0.03, 0.04, 0.06, 1)
-                bg_rect = Rectangle(pos=box.pos, size=box.size)
-            box.bind(pos=lambda instance, value: setattr(bg_rect, "pos", value))
-            box.bind(size=lambda instance, value: setattr(bg_rect, "size", value))
-
-            def keep_inside(*_args):
-                target_height = expanded_height if self.inventory_expanded else collapsed_height
-                box.size = (width, target_height)
-                box.x = max(0, Window.width - width - 12)
-                box.y = max(80, Window.height - target_height - 90)
-
-            header = Button(
-                text="MMX4 Inventory (click to hide)",
-                size_hint=(1, None),
-                height=28,
-            )
-
-            scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False, do_scroll_y=True)
-            label = Label(
-                text="\n".join(self._inventory_lines(ctx)),
-                halign="left",
-                valign="top",
-                size_hint=(1, None),
-                markup=False,
-            )
-            label.bind(
-                width=lambda instance, value: setattr(instance, "text_size", (value, None)),
-                texture_size=lambda instance, value: setattr(instance, "height", value[1]),
-            )
-            scroll.add_widget(label)
-
-            def toggle_visible(_instance):
-                self.inventory_expanded = not self.inventory_expanded
-                scroll.opacity = 1 if self.inventory_expanded else 0
-                scroll.disabled = not self.inventory_expanded
-                header.text = "MMX4 Inventory (click to hide)" if self.inventory_expanded else "MMX4 Inventory (click to show)"
-                keep_inside()
-
-            header.bind(on_release=toggle_visible)
-            Window.bind(size=keep_inside)
-            box.add_widget(header)
-            box.add_widget(scroll)
-            Window.add_widget(box)
-            self.inventory_box = box
-            self.inventory_tab = label
-            keep_inside()
-            logger.info("Added MMX4 Inventory overlay to client UI.")
-
-        Clock.schedule_once(build_overlay, 0)
-
-    async def _show_energy_link_ui(self, ctx: "MMX4Context", current_hp: int, max_health_value: int, force: bool = False) -> None:
-        if not self._slot_option_enabled("energy_link"):
-            return
-
-        pool = self._get_energy_pool(ctx)
-        self.current_hp = current_hp
-        self.current_max_hp = max_health_value
-        self._update_inventory_tab_safe(ctx)
-        now = time.time()
-        message = f"EnergyLink: {pool // ENERGY_LINK_EXCHANGE_RATE} HP | HP: {current_hp}/{max_health_value}"
-
-        # Only print/display when the visible status actually changes.
-        # This prevents the client log from being spammed every watcher tick.
-        if not force and message == self.last_energy_status_text:
-            return
-
-        self.last_energy_status_text = message
-        self.last_energy_pool = pool
-        self.last_energy_ui_time = now
-        logger.info(message)
-
+    def max_health(self, ctx: "MMX4Context") -> int:
+        hearts = sum(1 for item in ctx.items_received if item.item == 14575113)
+        return 32 + 2 * min(hearts, 8)
 
     async def command_heal(self, ctx: "MMX4Context", raw_amount: str = "999") -> None:
         """Spend EnergyLink to heal current HP when auto-heal is disabled."""
         if not self._slot_option_enabled("energy_link"):
-            logger.info("Cannot heal: EnergyLink is disabled for this slot.")
+            logger.info("Healing is not available: EnergyLink is turned off in your YAML.")
             return
 
         try:
@@ -619,7 +470,7 @@ class MMX4Client:
         try:
             current_hp = await self._read_current_hp(ctx)
         except emu.RequestFailedError:
-            logger.info("Cannot heal: DuckStation is not connected or HP could not be read.")
+            logger.info("Can't heal yet: the game is not connected.")
             return
 
         max_hp = 32
@@ -628,7 +479,7 @@ class MMX4Client:
                 max_hp += 2
 
         if not self._is_hp_value_in_level(current_hp, max_hp):
-            logger.info("Cannot heal: current HP does not look like active level gameplay.")
+            logger.info("Can't heal right now: you need to be alive in a stage.")
             return
 
         pool = self._get_energy_pool(ctx)
@@ -637,7 +488,7 @@ class MMX4Client:
         heal_amount = min(amount, missing_hp, max_affordable)
 
         if heal_amount <= 0:
-            logger.info(f"Cannot heal: HP {current_hp}/{max_hp}, EnergyLink pool {pool // ENERGY_LINK_EXCHANGE_RATE} HP.")
+            logger.info("Your HP is already full." if not missing_hp else "The EnergyLink pool is empty.")
             return
 
         await self._spend_energy(ctx, heal_amount)
@@ -645,8 +496,7 @@ class MMX4Client:
         await self._write_current_hp(ctx, current_hp + heal_amount)
         self.current_hp = current_hp + heal_amount
         self.current_max_hp = max_hp
-        self._update_inventory_tab_safe(ctx)
-        logger.info(f"Healed {heal_amount} HP from EnergyLink. HP is now {current_hp + heal_amount}/{max_hp}.")
+        logger.info(f"Healed {heal_amount} HP. You now have {current_hp + heal_amount}/{max_hp}.")
 
     async def _handle_link_features(self, ctx: "MMX4Context", max_health_value: int) -> None:
         current_hp = self.read_results[4][0]
@@ -690,9 +540,8 @@ class MMX4Client:
             self.current_lives = current_lives
             self.initial_tutorial_amnesty_applied = True
             self.restore_lives_pending = False
-            logger.info(f"Set MMX4 lives to DeathLink amnesty value: {amnesty_lives}.")
+            logger.info(f"You have {amnesty_lives} spare lives.")
 
-        await self._show_energy_link_ui(ctx, current_hp, max_health_value)
 
         if self.force_death_pending:
             self.force_death_pending = False
@@ -710,8 +559,7 @@ class MMX4Client:
             self.last_life_count = current_lives
             self.was_alive = False  # this death must not be sent back out
             self.last_hp = None
-            logger.info(f"Received DeathLink; forced MMX4 death and reset lives to amnesty value: {amnesty_lives}.")
-            self._update_inventory_tab_safe(ctx)
+            logger.info("DeathLink received.")
             return
 
         # Keep the amnesty reset alive through the death/respawn transition.
@@ -740,7 +588,7 @@ class MMX4Client:
                         "cause": f"{ctx.player_names[ctx.slot]} got a game over in Mega Man X4"
                     }
                 }])
-                logger.info("Sent DeathLink for a Mega Man X4 game over.")
+                logger.info("Game over: DeathLink sent.")
 
         # DamageLink outgoing. Runs before auto-heal so healing cannot hide a hit.
         if (
@@ -785,7 +633,7 @@ class MMX4Client:
         # EnergyLink auto-heal only runs while alive and outside loading/stage-clear transitions.
         if (
             self._slot_option_enabled("energy_link")
-            and self._slot_option_enabled("energy_link_auto_heal")
+            and self.auto_heal_enabled()
             and not in_stage_transition
             and alive
             and current_hp > 0
@@ -803,7 +651,6 @@ class MMX4Client:
         # death animation cannot turn an ordinary death into a game over.
         if alive:
             self.last_life_count = current_lives
-        self._update_inventory_tab_safe(ctx)
 
     async def game_watcher(self, ctx: "MMX4Context") -> None:
         if ctx.server is None:
@@ -811,10 +658,6 @@ class MMX4Client:
 
         if ctx.slot is None:
             return
-
-        if not self.gui_tab_attach_tried:
-            self.gui_tab_attach_tried = True
-            self.attach_gui_tab(ctx)
 
         if self.needs_tag_update:
             self.needs_tag_update = False
@@ -1240,6 +1083,24 @@ class MMX4CommandProcessor(ClientCommandProcessor):
         """Spend EnergyLink to heal: /heal or /heal <amount>"""
         Utils.async_start(self.ctx.client.command_heal(self.ctx, amount))
 
+    def _cmd_autoheal(self) -> None:
+        """Turn automatic healing from EnergyLink on or off."""
+        client = self.ctx.client
+        if not client._slot_option_enabled("energy_link"):
+            logger.info("Auto-heal is not available: EnergyLink is turned off in your YAML.")
+            return
+        client.auto_heal_override = not client.auto_heal_enabled()
+        logger.info(f"Auto-heal is now {'on' if client.auto_heal_override else 'off'}.")
+
+    def _cmd_status(self) -> None:
+        """Show what is connected and what to do next."""
+        status = self.ctx.status()
+        for name, ok in status["connections"]:
+            logger.info(f"{name}: {'connected' if ok else 'not connected'}")
+        for name, value in status["player"]:
+            logger.info(f"{name}: {value}")
+        logger.info(status["next_step"])
+
 
 class MMX4Context(CommonContext):
     game = "Mega Man X4"
@@ -1251,32 +1112,101 @@ class MMX4Context(CommonContext):
         super().__init__(server_address, password)
         self.client = MMX4Client()
         self.emu = None  # DuckStation memory, once the patched game is found
+        self.patch_slot_name = None  # read from the .apmmx4, so it needn't be typed
+
+    def status(self) -> dict:
+        """Everything the game tab and /status show."""
+        client = self.client
+        server = bool(self.server and self.slot is not None)
+        game = self.emu is not None
+        if not game:
+            next_step = "Open your .apmmx4 file, or start the patched game in DuckStation."
+        elif not server:
+            next_step = "Type the server address at the top and press Connect."
+        else:
+            next_step = "You're all set. Have fun!"
+
+        energy_link = client._slot_option_enabled("energy_link")
+        max_hp = client.max_health(self)
+        in_stage = game and server and client.current_hp is not None and 0 < client.current_hp <= max_hp
+        player = [
+            ("HP", f"{client.current_hp}/{max_hp}" if in_stage else "-"),
+            ("Spare lives", str(client.current_lives) if in_stage else "-"),
+        ]
+        if server:
+            if energy_link:
+                player.append(("EnergyLink pool", f"{client._get_energy_pool(self) // ENERGY_LINK_EXCHANGE_RATE} HP"))
+            for label, option in (("DeathLink", "death_link"), ("DamageLink", "damage_link")):
+                player.append((label, "On" if client._slot_option_enabled(option) else "Off"))
+
+        counts = client._received_item_counts(self)
+
+        def owned(names, suffix=""):
+            return [(name.removesuffix(suffix), name in counts) for name in names]
+
+        def tanks(name, total):
+            label = name if total == 1 else name + " {}"
+            return [(label.format(n), counts.get(name, 0) >= n) for n in range(1, total + 1)]
+
+        names = list(ITEM_ID_TO_NAME.values())
+        collection = [
+            ("Stages", owned([n for n in names if n.endswith(" Stage Access")], " Stage Access")),
+            ("Weapons", owned(["Lightning Web", "Aiming Laser", "Double Cyclone", "Rising Fire",
+                               "Ground Hunter", "Soul Body", "Twin Slasher", "Frost Tower"])),
+            ("Armor", owned(["Helmet Upgrade", "Body Upgrade", "Plasma Shot Upgrade",
+                             "Stock Charge Upgrade", "Legs Upgrade"])),
+            ("Tanks", tanks("Heart Tank", 8) + tanks("Sub Tank", 2)
+             + tanks("Weapon Energy Tank", 1) + tanks("Extra Lives Tank", 1)),
+        ]
+        return {
+            "next_step": next_step,
+            "connections": [("DuckStation game", game), ("Archipelago server", server)],
+            "player": player,
+            "energy_link": server and energy_link,
+            "can_heal": bool(in_stage and energy_link),
+            "auto_heal": client.auto_heal_enabled(),
+            "collection": collection,
+        }
 
     async def server_auth(self, password_requested: bool = False):
         if password_requested and not self.password:
             await super().server_auth(password_requested)
+        if self.auth is None:
+            self.auth = self.patch_slot_name
         await self.get_username()
         await self.send_connect()
 
     def on_package(self, cmd: str, args: dict) -> None:
+        if cmd == "ConnectionRefused":
+            self.patch_slot_name = None  # ask for the name next time
         self.client.on_package(self, cmd, args)
 
     def make_gui(self):
         ui = super().make_gui()
-        ui.base_title = "Archipelago Mega Man X4 Client (DuckStation)"
-        return ui
+
+        class MMX4Manager(ui):
+            base_title = "Archipelago Mega Man X4 Client (DuckStation)"
+
+            def build(self):
+                container = super().build()
+                if hasattr(self, "add_client_tab"):  # missing on older Archipelago releases
+                    from .UI import GameTab
+                    self.add_client_tab("Mega Man X4", GameTab(self.ctx))
+                return container
+
+        return MMX4Manager
 
 
 async def find_game(ctx: MMX4Context) -> str:
     """Attaches ctx.emu to a DuckStation running the game. Returns a status message."""
-    status = "Waiting for DuckStation (with ExportSharedMemory turned on)..."
+    status = "Looking for the game in DuckStation..."
     for memory in emu.open_instances():
         if await ctx.client.validate_rom(memory):
             ctx.emu = memory
             ctx.client.reset_game_state()
             return "Connected to Mega Man X4 in DuckStation."
         memory.close()
-        status = "Found DuckStation. Waiting for the patched Mega Man X4 to load..."
+        status = "DuckStation is open. Waiting for the patched Mega Man X4 to start..."
     return status
 
 
@@ -1302,6 +1232,21 @@ async def game_loop(ctx: MMX4Context) -> None:
             pass
 
 
+def explain_patch_error(error: Exception) -> str:
+    """Turns a patching failure into something a player can act on."""
+    text = str(error)
+    if isinstance(error, (zlib.error, zipimport.ZipImportError)):
+        advice = ("Close Archipelago completely, including the Launcher, and open it again. "
+                  "This happens when the apworld is updated while Archipelago is running.")
+    elif "MD5" in text or "checksum" in text or "too small" in text:
+        advice = "That .bin is not the version this needs. Use an unmodified Mega Man X4 (USA) disc image."
+    elif isinstance(error, PermissionError):
+        advice = "A file is in use. Close DuckStation and try again."
+    else:
+        advice = "Check the log in Archipelago's logs folder for details."
+    return f"{advice}\n\nDetails: {text}"
+
+
 def start_game(patch_file: str) -> dict:
     """Patches the ROM and opens it in DuckStation. Returns the patch's metadata."""
     import Patch
@@ -1310,7 +1255,7 @@ def start_game(patch_file: str) -> dict:
         metadata, cue_file = Patch.create_rom_file(patch_file)
     except Exception as error:
         logger.exception(error)
-        Utils.messagebox("Error Patching Game", str(error), True)
+        Utils.messagebox("Could not patch the game", explain_patch_error(error), True)
         return {}
     try:
         emu.launch(str(settings.get_settings().mmx4_options.duckstation_path), cue_file)
@@ -1326,12 +1271,12 @@ def launch_client(*args: str) -> None:
         parser.add_argument("patch_file", default="", type=str, nargs="?", help="Path to an .apmmx4 file")
         options = parser.parse_args(args)
 
-        if options.patch_file:
-            server = start_game(options.patch_file).get("server")
-            if server:
-                options.connect = server
+        metadata = start_game(options.patch_file) if options.patch_file else {}
+        if metadata.get("server"):
+            options.connect = metadata["server"]
 
         ctx = MMX4Context(options.connect, options.password)
+        ctx.patch_slot_name = metadata.get("player_name") or None
         ctx.server_task = asyncio.create_task(server_loop(ctx), name="ServerLoop")
         if gui_enabled:
             ctx.run_gui()

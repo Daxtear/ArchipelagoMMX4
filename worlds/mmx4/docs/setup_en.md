@@ -27,7 +27,7 @@ Run DuckStation once first and finish its setup (BIOS and controller), then clos
 1. Install the APWorld
 2. Run your .apmmx4 file with the Archipelago Launcher
 3. The first time, you will be asked for your Mega Man X4 (USA) .bin file and your DuckStation program
-4. The client patches the game, starts DuckStation and connects. Enter your slot name in the client
+4. The client patches the game, starts DuckStation and connects. The **Mega Man X4** tab shows what is connected, what you have and what to do next
 
 ### Manual setup
 
