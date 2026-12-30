@@ -25,4 +25,4 @@ Assuming you have either the Stock Charge or Plasma Shot Upgrade or both, you ca
 
 * Black Zero does not work
 * DeathLink is sent only on a game over
-* Energy Link may cause stutters
+* Buster Upgrade cycling might be a bit quick

@@ -59,3 +59,6 @@ Run DuckStation once first and finish its setup (BIOS and controller), then clos
 ### I only get the armor capsule in Cyber Peacock's stage
 * When playing as Zero, that's currently the way it is
 * The other locations don't have any items in them though, so don't worry about it
+
+### I am playing as Black Zero and something isn't working
+* Playing as Black Zero will cause issues and crash the game
